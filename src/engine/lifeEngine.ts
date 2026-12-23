@@ -17,6 +17,13 @@ export class LifeEngine {
   readonly height = GRID_H;
   readonly vonk: VonkMaskData;
   readonly texData = new Uint8Array(GRID_SIZE * 4);
+  // 3D depth extrusion texture:
+  // R = upward vertical stack height (0..255)
+  // G = downward vertical stack depth (0..255)
+  // B = vertical spawn/decay energy (0..255)
+  // A = per-column glyph seed for layered math symbols (0..255)
+  readonly depthTexData = new Uint8Array(GRID_SIZE * 4);
+  public depthDirty = true;
 
   // Core simulation state (zero allocations during stepping)
   private readonly state = new Uint8Array(GRID_SIZE);
@@ -26,6 +33,9 @@ export class LifeEngine {
   private readonly fade = new Uint8Array(GRID_SIZE);
   private readonly age = new Uint8Array(GRID_SIZE);
   private readonly killCooldown = new Uint8Array(GRID_SIZE);
+  private readonly upHeight = new Uint8Array(GRID_SIZE);
+  private readonly downDepth = new Uint8Array(GRID_SIZE);
+  private readonly targetHeight = new Uint8Array(GRID_SIZE);
 
   // Active evaluation queue (exact incremental B3/S23 Game of Life)
   private evalList = new Int32Array(GRID_SIZE);
@@ -117,6 +127,11 @@ export class LifeEngine {
     } else {
       this.texData[o + 3] = 0;
     }
+    // Mirror 3D vertical height/depth into compact depth texture
+    this.depthTexData[o] = this.upHeight[idx];
+    this.depthTexData[o + 1] = this.downDepth[idx];
+    this.depthTexData[o + 2] = this.state[idx] ? Math.min(255, 110 + (255 - this.age[idx])) : (this.upHeight[idx] >> 1);
+    this.depthTexData[o + 3] = (this.glyph[idx] * 17 + (idx & 63)) & 255;
   }
 
   private setCellRaw(
@@ -154,9 +169,16 @@ export class LifeEngine {
         const jitter = ((this.rand() - 0.5) * 26) | 0;
         this.colorIdx[idx] = (this.vonk.colorMap[idx] + jitter + 256) & 255;
       }
+      // Each born cell gets an organic target spire height in the vertical axis
+      this.targetHeight[idx] = 110 + ((this.rand() * 145) | 0);
+      if (this.upHeight[idx] < 24) this.upHeight[idx] = 24;
+      if (this.downDepth[idx] < 20) this.downDepth[idx] = 20;
     } else {
+      this.targetHeight[idx] = 0;
       if (instantFadeZero) {
         this.fade[idx] = Math.min(this.fade[idx], 130); // quick void ember flash
+        this.upHeight[idx] = Math.min(this.upHeight[idx], 80);
+        this.downDepth[idx] = Math.min(this.downDepth[idx], 70);
       }
       if (applyKillCooldown) {
         this.killCooldown[idx] = 255;
@@ -166,6 +188,7 @@ export class LifeEngine {
     this.enqueueGlow(idx);
     this.writePixel(idx);
     this.textureDirty = true;
+    this.depthDirty = true;
   }
 
   /**
@@ -178,11 +201,16 @@ export class LifeEngine {
     this.fade.fill(0);
     this.age.fill(0);
     this.killCooldown.fill(0);
+    this.upHeight.fill(0);
+    this.downDepth.fill(0);
+    this.targetHeight.fill(0);
     this.evalFlag.fill(0);
     this.nextEvalFlag.fill(0);
     this.glowFlag.fill(0);
     this.nextGlowFlag.fill(0);
     this.texData.fill(0);
+    this.depthTexData.fill(0);
+    this.depthDirty = true;
 
     this.evalCount = 0;
     this.glowCount = 0;
@@ -416,6 +444,7 @@ export class LifeEngine {
 
     this.generation++;
     this.textureDirty = true;
+    this.depthDirty = true;
   }
 
   private injectVonkVitality(): void {
@@ -485,11 +514,29 @@ export class LifeEngine {
 
       if (this.state[idx]) {
         let a = this.age[idx];
+        let keep = false;
         if (a < 255) {
           a = Math.min(255, a + ageStep);
           this.age[idx] = a;
-          this.writePixel(idx);
           changed = true;
+          keep = true;
+        }
+        // Smoothly grow 3D vertical stack toward targetHeight while alive
+        const tgt = this.targetHeight[idx] || 180;
+        const growStep = Math.max(1, Math.round(dt * 95));
+        if (this.upHeight[idx] < tgt) {
+          this.upHeight[idx] = Math.min(tgt, this.upHeight[idx] + growStep);
+          changed = true;
+          keep = true;
+        }
+        const downTgt = (tgt * 0.85) | 0;
+        if (this.downDepth[idx] < downTgt) {
+          this.downDepth[idx] = Math.min(downTgt, this.downDepth[idx] + growStep);
+          changed = true;
+          keep = true;
+        }
+        if (keep) {
+          this.writePixel(idx);
           if (!this.nextGlowFlag[idx]) {
             this.nextGlowFlag[idx] = 1;
             this.nextGlowList[nextCount++] = idx;
@@ -498,18 +545,33 @@ export class LifeEngine {
       } else {
         let f = this.fade[idx];
         let kc = this.killCooldown[idx];
+        let uh = this.upHeight[idx];
+        let dd = this.downDepth[idx];
+        const decayStep = Math.max(1, Math.round(dt * (kc > 0 ? 280 : 120)));
         if (f > 0) {
           const stepAmt = kc > 0 ? fastKillFadeStep : fadeStep;
           f = f > stepAmt ? f - stepAmt : 0;
           this.fade[idx] = f;
-          this.writePixel(idx);
+          changed = true;
+        }
+        if (uh > 0) {
+          uh = uh > decayStep ? uh - decayStep : 0;
+          this.upHeight[idx] = uh;
+          changed = true;
+        }
+        if (dd > 0) {
+          dd = dd > decayStep ? dd - decayStep : 0;
+          this.downDepth[idx] = dd;
           changed = true;
         }
         if (kc > 0) {
           kc = kc > cooldownStep ? kc - cooldownStep : 0;
           this.killCooldown[idx] = kc;
         }
-        if ((f > 0 || kc > 0) && !this.nextGlowFlag[idx]) {
+        if (changed) {
+          this.writePixel(idx);
+        }
+        if ((f > 0 || kc > 0 || uh > 0 || dd > 0) && !this.nextGlowFlag[idx]) {
           this.nextGlowFlag[idx] = 1;
           this.nextGlowList[nextCount++] = idx;
         }
@@ -529,6 +591,7 @@ export class LifeEngine {
 
     if (changed) {
       this.textureDirty = true;
+      this.depthDirty = true;
     }
   }
 

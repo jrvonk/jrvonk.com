@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Box,
   Eraser,
   Maximize2,
   Menu,
@@ -30,6 +31,8 @@ const MIN_ZOOM = 0.72;
 const MAX_ZOOM = 140.0;
 const HOLD_ZOOM_SECONDS = 1.4; // Let visitor admire living math symbols up close
 const ZOOM_OUT_DURATION_SECONDS = 15.0; // Total time to finish 100x zoom-out reveal
+const WAIT_BEFORE_3D_SECONDS = 30.0; // Wait 30s after first zoom-out before rotating in 3D
+const ROTATE_3D_RAMP_SECONDS = 4.5; // Smooth transition into tilted 3D Z-axis view
 const SIM_STEP_INTERVAL = 1 / 11; // Crisp, hypnotic ~11 generations per second
 
 function computeBaseScale(
@@ -60,9 +63,23 @@ export default function App() {
   const brushModeRef = useRef<BrushMode>("spawn");
   const pausedRef = useRef(false);
   const baseScaleRef = useRef(1);
-  const cameraRef = useRef<CameraState>({ x: 320, y: 160, zoom: INITIAL_ZOOM });
+  const cameraRef = useRef<CameraState>({
+    x: 320,
+    y: 160,
+    zoom: INITIAL_ZOOM,
+    rotZ: 0,
+    tiltX: 0,
+  });
 
-  // Cinematic 15-second zoom-out animation state
+  // Cinematic 15s zoom-out + 30s wait + 3D rotation timeline
+  const timelineRef = useRef({
+    autoZoomActive: true,
+    elapsed: 0,
+    force3D: false,
+    force3DElapsed: 0,
+  });
+
+  // Keep autoZoomRef alias for minimal changes in wheel/pinch handlers
   const autoZoomRef = useRef({
     active: true,
     elapsed: 0,
@@ -132,8 +149,16 @@ export default function App() {
     cameraRef.current.x = engine.vonk.focusPoint.x;
     cameraRef.current.y = engine.vonk.focusPoint.y;
     cameraRef.current.zoom = INITIAL_ZOOM;
+    cameraRef.current.rotZ = 0;
+    cameraRef.current.tiltX = 0;
     autoZoomRef.current.active = true;
     autoZoomRef.current.elapsed = 0;
+    timelineRef.current = {
+      autoZoomActive: true,
+      elapsed: 0,
+      force3D: false,
+      force3DElapsed: 0,
+    };
     zoomTargetRef.current.active = false;
     setPaused(false);
     pausedRef.current = false;
@@ -143,12 +168,31 @@ export default function App() {
     const engine = engineRef.current;
     if (!engine) return;
     autoZoomRef.current.active = false;
+    timelineRef.current.force3D = false;
+    timelineRef.current.elapsed = ZOOM_OUT_DURATION_SECONDS;
+    cameraRef.current.rotZ = 0;
+    cameraRef.current.tiltX = 0;
     zoomTargetRef.current = {
       active: true,
       zoom: 1.0,
       x: engine.vonk.bounds.centerX,
       y: engine.vonk.bounds.centerY,
       speed: 5.5,
+    };
+  }, []);
+
+  const jumpTo3DView = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    autoZoomRef.current.active = false;
+    timelineRef.current.force3D = true;
+    timelineRef.current.force3DElapsed = 0;
+    zoomTargetRef.current = {
+      active: true,
+      zoom: 0.92,
+      x: engine.vonk.bounds.centerX,
+      y: engine.vonk.bounds.centerY,
+      speed: 4.5,
     };
   }, []);
 
@@ -177,10 +221,18 @@ export default function App() {
       x: engine.vonk.focusPoint.x,
       y: engine.vonk.focusPoint.y,
       zoom: INITIAL_ZOOM,
+      rotZ: 0,
+      tiltX: 0,
     };
     autoZoomRef.current = {
       active: true,
       elapsed: 0,
+    };
+    timelineRef.current = {
+      autoZoomActive: true,
+      elapsed: 0,
+      force3D: false,
+      force3DElapsed: 0,
     };
 
     const handleResize = () => updateSize();
@@ -201,14 +253,17 @@ export default function App() {
 
       const cam = cameraRef.current;
 
-      // 1) Cinematic logarithmic 100x -> 1x zoom-out revealing full "VONK" at ~15s
+      // 1) Cinematic logarithmic 100x -> 1x zoom-out revealing full "VONK" at ~15s,
+      //    then wait 30s and rotate on the Z axis + perspective tilt to reveal 3D vertical layers
+      timelineRef.current.elapsed += dt;
+      const totalT = timelineRef.current.elapsed;
+
       if (autoZoomRef.current.active) {
         autoZoomRef.current.elapsed += dt;
         const t = autoZoomRef.current.elapsed;
 
         if (t <= HOLD_ZOOM_SECONDS) {
           cam.zoom = INITIAL_ZOOM;
-          // Gentle alive micro-drift while zoomed in
           cam.x = engine.vonk.focusPoint.x + Math.sin(t * 0.9) * 0.35;
           cam.y = engine.vonk.focusPoint.y + Math.cos(t * 0.7) * 0.25;
         } else {
@@ -216,12 +271,10 @@ export default function App() {
           const p = Math.min(1, (t - HOLD_ZOOM_SECONDS) / span);
           const eased = easeInOutCubic(p);
 
-          // Exponential zoom interpolation gives constant, cinematic perceived speed
           cam.zoom = Math.exp(
             Math.log(INITIAL_ZOOM) + (Math.log(1.0) - Math.log(INITIAL_ZOOM)) * eased
           );
 
-          // Keep center anchored smoothly from focal letter junction -> center of VONK
           const panEase = easeInOutCubic(Math.min(1, p * 1.15));
           cam.x =
             engine.vonk.focusPoint.x +
@@ -255,6 +308,23 @@ export default function App() {
           cam.y = tgt.y;
           tgt.active = false;
         }
+      }
+
+      // Smooth 3D rotation reveal after the 30-second wait (or immediately via menu)
+      const start3DAt = ZOOM_OUT_DURATION_SECONDS + WAIT_BEFORE_3D_SECONDS;
+      if (timelineRef.current.force3D || totalT >= start3DAt) {
+        if (timelineRef.current.force3D) {
+          timelineRef.current.force3DElapsed += dt;
+        }
+        const t3d = timelineRef.current.force3D
+          ? timelineRef.current.force3DElapsed
+          : totalT - start3DAt;
+        const ramp = easeInOutCubic(Math.min(1, t3d / ROTATE_3D_RAMP_SECONDS));
+        cam.tiltX = ramp * 0.64; // ~36 deg perspective tilt reveals vertical Z stack
+        cam.rotZ = ramp * (Math.sin(t3d * 0.24) * 0.34); // gentle continuous Z-axis rotation
+      } else {
+        cam.tiltX += (0 - cam.tiltX) * Math.min(1, dt * 6);
+        cam.rotZ += (0 - cam.rotZ) * Math.min(1, dt * 6);
       }
 
       // Keep camera gently bounded near the simulation field
@@ -528,6 +598,10 @@ export default function App() {
             <DropdownMenuItem onSelect={jumpToFullView}>
               <Maximize2 className="size-4 text-zinc-400" />
               <span>View full VONK</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={jumpTo3DView}>
+              <Box className="size-4 text-violet-400" />
+              <span>Rotate to 3D view</span>
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => setPaused((p) => !p)}>
               {paused ? (

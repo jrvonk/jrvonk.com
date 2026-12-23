@@ -5,6 +5,8 @@ export interface CameraState {
   x: number; // grid coordinate at viewport center
   y: number;
   zoom: number; // 1.0 = full VONK reveal, 100.0 = 100x zoomed in
+  rotZ: number; // Z-axis rotation in radians
+  tiltX: number; // perspective pitch tilt in radians (reveals 3D vertical axis)
 }
 
 export interface PointerOverlay {
@@ -37,11 +39,18 @@ uniform vec2 uCamera;         // center grid coord
 uniform float uCellPx;        // CSS pixels per grid cell
 uniform float uTime;          // elapsed seconds
 uniform sampler2D uStateTex;  // R=fade, G=glyph, B=colorIdx, A=alive/energy
+uniform sampler2D uDepthTex;  // R=upHeight, G=downDepth, B=verticalEnergy, A=glyphSeed
 uniform sampler2D uAtlasTex;  // 8x8 white glyph atlas
 uniform vec4 uPointer;        // xy = CSS px, z = radius CSS px, w = intensity (0..1)
 uniform float uPointerMode;   // 0 = spawn, 1 = kill
 uniform float uAtlasCols;
 uniform float uAtlasRows;
+uniform float uLayerZ;        // normalized layer offset (-1..+1)
+uniform float uLayerOpacity;  // 0..1 depth fade
+uniform float uIsBasePass;    // 1.0 for flat/base pass, 0.0 for tilted 3D overlay layers
+uniform float uRotZ;          // Z-axis rotation (radians)
+uniform float uTiltX;         // X-axis perspective tilt (radians)
+uniform float uDepthScale;    // vertical separation in grid-cell units
 
 // Smooth vibrant mathematical spectrum matching symbols.ts
 vec3 palette(float t) {
@@ -67,42 +76,101 @@ void main() {
   vec2 screenPx = vec2(gl_FragCoord.x / uDpr, uResolution.y - gl_FragCoord.y / uDpr);
   vec2 uvScreen = screenPx / uResolution;
 
-  // Deep obsidian mathematical void with subtle radial vignette
+  // Deep obsidian mathematical void with subtle radial vignette (drawn on base pass)
   vec2 vig = uvScreen - 0.5;
   float vigDist = dot(vig, vig);
   vec3 bg = mix(vec3(0.022, 0.032, 0.068), vec3(0.008, 0.011, 0.024), smoothstep(0.0, 0.58, vigDist));
 
-  // Grid coordinate
-  vec2 gPos = uCamera + (screenPx - uResolution * 0.5) / uCellPx;
+  // Project screen coordinate onto the rotated & tilted 3D plane at depth uLayerZ
+  vec2 rel = (screenPx - uResolution * 0.5);
+  float cz = cos(uRotZ);
+  float sz = sin(uRotZ);
+  vec2 gPos;
+  if (abs(uTiltX) > 0.001 || abs(uRotZ) > 0.001) {
+    // Inverse-project ray onto tilted plane z = uLayerZ * uDepthScale
+    float fov = max(uResolution.x, uResolution.y) * 1.15;
+    vec3 rd = normalize(vec3(rel.x, rel.y, fov));
+    float cx = cos(uTiltX);
+    float sx = sin(uTiltX);
+    // Rotate plane normal (0, 0, 1) around X by uTiltX -> (0, -sx, cx)
+    // Shift origin along world Y/Z to center the stacked volume
+    float planeZ = uLayerZ * uDepthScale;
+    float denom = rd.y * (-sx) + rd.z * cx;
+    if (abs(denom) < 0.001) {
+      if (uIsBasePass > 0.5) {
+        gl_FragColor = vec4(bg, 1.0);
+      } else {
+        gl_FragColor = vec4(0.0);
+      }
+      return;
+    }
+    // Distance from camera (0, 0, -fov) to plane
+    float tHit = (planeZ + fov * cx) / denom;
+    if (tHit <= 10.0) {
+      if (uIsBasePass > 0.5) {
+        gl_FragColor = vec4(bg, 1.0);
+      } else {
+        gl_FragColor = vec4(0.0);
+      }
+      return;
+    }
+    vec3 hit = vec3(0.0, 0.0, -fov) + rd * tHit;
+    // Transform hit back into local plane coordinates (undo X tilt, then undo Z rotation)
+    float localX = hit.x;
+    float localY = hit.y * cx + (hit.z - planeZ) * sx;
+    // Undo Z rotation
+    vec2 unrot = vec2(localX * cz + localY * sz, -localX * sz + localY * cz);
+    gPos = uCamera + unrot / uCellPx;
+  } else {
+    gPos = uCamera + rel / uCellPx;
+  }
+
   vec2 cell = floor(gPos);
   vec2 local = fract(gPos);
 
-  // Subtle architectural grid lines visible only when zoomed in close
-  float gridVis = smoothstep(10.0, 34.0, uCellPx);
-  if (gridVis > 0.001) {
-    float edgeX = min(local.x, 1.0 - local.x);
-    float edgeY = min(local.y, 1.0 - local.y);
-    float minEdge = min(edgeX, edgeY);
-    float lineW = clamp(1.0 / uCellPx, 0.005, 0.03);
-    float line = (1.0 - smoothstep(0.0, lineW * 1.4, minEdge)) * gridVis;
-    bg += vec3(0.04, 0.075, 0.13) * line * 0.42;
+  // Subtle architectural grid lines visible only when zoomed in close on base pass
+  vec3 col = uIsBasePass > 0.5 ? bg : vec3(0.0);
+  if (uIsBasePass > 0.5) {
+    float gridVis = smoothstep(10.0, 34.0, uCellPx);
+    if (gridVis > 0.001) {
+      float edgeX = min(local.x, 1.0 - local.x);
+      float edgeY = min(local.y, 1.0 - local.y);
+      float minEdge = min(edgeX, edgeY);
+      float lineW = clamp(1.0 / uCellPx, 0.005, 0.03);
+      float line = (1.0 - smoothstep(0.0, lineW * 1.4, minEdge)) * gridVis;
+      col += vec3(0.04, 0.075, 0.13) * line * 0.42;
+    }
   }
 
-  vec3 col = bg;
+  float outAlpha = uIsBasePass > 0.5 ? 1.0 : 0.0;
 
   // Sample grid state inside bounds
   if (cell.x >= 0.0 && cell.y >= 0.0 && cell.x < uGridSize.x && cell.y < uGridSize.y) {
     vec2 stateUV = (cell + 0.5) / uGridSize;
     vec4 st = texture2D(uStateTex, stateUV);
+    vec4 dp = texture2D(uDepthTex, stateUV);
 
     float fade = st.r;
-    if (fade > 0.005) {
-      float glyphIdx = floor(st.g * 255.0 + 0.5);
-      float colorT = st.b;
-      float isAlive = step(0.495, st.a);
+    float layerVis = 1.0;
+
+    if (uIsBasePass < 0.5) {
+      // For extruded 3D vertical layers, only render symbols whose vertical spire reaches |uLayerZ|
+      float absZ = abs(uLayerZ);
+      float reach = uLayerZ >= 0.0 ? dp.r : dp.g;
+      layerVis = smoothstep(absZ - 0.10, absZ + 0.08, reach) * uLayerOpacity;
+      fade = max(fade, reach * layerVis * 0.92) * layerVis;
+    }
+
+    if (fade > 0.005 && layerVis > 0.01) {
+      float baseGlyph = floor(st.g * 255.0 + 0.5);
+      // Distinct math symbol per vertical Z layer so the 3D stack looks richly varied
+      float layerShift = floor(abs(uLayerZ) * 19.0 + 0.5) + floor(dp.a * 11.0);
+      float glyphIdx = uIsBasePass > 0.5 ? baseGlyph : mod(baseGlyph + layerShift, 64.0);
+      float colorT = st.b + uLayerZ * 0.065;
+      float isAlive = uIsBasePass > 0.5 ? step(0.495, st.a) : step(0.18, dp.b);
       float energy = clamp((st.a - 0.502) * 2.0, 0.0, 1.0) * isAlive;
 
-      vec3 baseHue = palette(colorT + sin(uTime * 0.28 + cell.x * 0.03 + cell.y * 0.02) * 0.025);
+      vec3 baseHue = palette(colorT + sin(uTime * 0.28 + cell.x * 0.03 + cell.y * 0.02 + uLayerZ * 1.4) * 0.025);
 
       // Glyph UV inside the 8x8 atlas
       float colIdx = mod(glyphIdx, uAtlasCols);
@@ -114,71 +182,72 @@ void main() {
       float glyphAlpha = texture2D(uAtlasTex, atlasUV).a;
 
       // Center radial distance for soft glow halo and zoomed-out stipple core.
-      // Smoothly feather to zero at tile boundaries so close-ups have zero boxy seams.
       vec2 centered = local - 0.5;
       float dist2 = dot(centered, centered);
       vec2 edgeFade = smoothstep(0.50, 0.22, abs(centered));
       float tileMask = edgeFade.x * edgeFade.y;
       float halo = exp(-dist2 * 7.2) * tileMask;
 
-      // When zoomed out very far (< 5.5px/cell), blend glyph smoothly with luminous core
-      // so VONK stays ultra-vivid on both desktop and mobile while keeping crisp math texture.
       float farBlend = smoothstep(6.0, 1.5, uCellPx);
       float coreShape = smoothstep(0.52, 0.12, sqrt(dist2));
       float shape = mix(glyphAlpha, max(glyphAlpha * 1.25, coreShape * 0.96), farBlend);
-
-      // Subtle round soft aura when zoomed way in (never clips at tile edges!)
       float tileGlow = exp(-dist2 * 4.4) * tileMask * smoothstep(12.0, 40.0, uCellPx) * 0.24;
 
-      if (isAlive > 0.5) {
-        // Living symbol: blazing saturated jewel tone + gentle white-tinted birth shimmer
-        float pulse = 0.94 + 0.06 * sin(uTime * 3.0 + glyphIdx * 0.7 + cell.x * 0.15);
-        vec3 birthColor = mix(baseHue, vec3(0.95, 0.98, 1.0), energy * 0.36);
-        float glyphBright = (1.16 + energy * 0.42) * pulse;
-
-        // Soft glowing aura around alive symbol
-        col += baseHue * (halo * 0.36 + tileGlow) * (0.82 + energy * 0.45);
-        // Sharp crisp mathematical glyph foreground
-        col = mix(col, birthColor * glyphBright, clamp(shape, 0.0, 1.0));
+      if (uIsBasePass > 0.5) {
+        if (isAlive > 0.5) {
+          float pulse = 0.94 + 0.06 * sin(uTime * 3.0 + glyphIdx * 0.7 + cell.x * 0.15);
+          vec3 birthColor = mix(baseHue, vec3(0.95, 0.98, 1.0), energy * 0.36);
+          float glyphBright = (1.16 + energy * 0.42) * pulse;
+          col += baseHue * (halo * 0.36 + tileGlow) * (0.82 + energy * 0.45);
+          col = mix(col, birthColor * glyphBright, clamp(shape, 0.0, 1.0));
+        } else {
+          float trail = fade * fade;
+          vec3 emberHue = baseHue * 0.68;
+          col += emberHue * (halo * 0.20 + shape * 0.48) * trail;
+        }
       } else {
-        // Dead / fading phosphorescent trail
-        float trail = fade * fade;
-        vec3 emberHue = baseHue * 0.68;
-        col += emberHue * (halo * 0.20 + shape * 0.48) * trail;
+        // Additive extruded 3D symbol layer
+        float alpha = clamp((shape * 0.95 + halo * 0.28) * fade * layerVis, 0.0, 1.0);
+        col = baseHue * (1.05 + energy * 0.35) * alpha;
+        outAlpha = alpha;
       }
     }
 
-    // Extra subtle wide ambient bloom when zoomed out so VONK radiates into the void
-    float bloomMix = smoothstep(11.0, 1.5, uCellPx);
-    if (bloomMix > 0.01) {
-      vec2 stepUV = 1.6 / uGridSize;
-      float nbFade =
-        texture2D(uStateTex, stateUV + vec2( stepUV.x, 0.0)).r +
-        texture2D(uStateTex, stateUV + vec2(-stepUV.x, 0.0)).r +
-        texture2D(uStateTex, stateUV + vec2(0.0,  stepUV.y)).r +
-        texture2D(uStateTex, stateUV + vec2(0.0, -stepUV.y)).r;
-      vec3 bloomHue = palette(texture2D(uStateTex, stateUV).b + 0.02);
-      col += bloomHue * (nbFade * 0.11) * bloomMix;
+    // Extra subtle wide ambient bloom on base pass when zoomed out
+    if (uIsBasePass > 0.5) {
+      float bloomMix = smoothstep(11.0, 1.5, uCellPx);
+      if (bloomMix > 0.01) {
+        vec2 stepUV = 1.6 / uGridSize;
+        float nbFade =
+          texture2D(uStateTex, stateUV + vec2( stepUV.x, 0.0)).r +
+          texture2D(uStateTex, stateUV + vec2(-stepUV.x, 0.0)).r +
+          texture2D(uStateTex, stateUV + vec2(0.0,  stepUV.y)).r +
+          texture2D(uStateTex, stateUV + vec2(0.0, -stepUV.y)).r;
+        vec3 bloomHue = palette(texture2D(uStateTex, stateUV).b + 0.02);
+        col += bloomHue * (nbFade * 0.11) * bloomMix;
+      }
     }
   }
 
-  // Interactive glowing cursor / touch reticle
-  if (uPointer.w > 0.01) {
+  // Interactive glowing cursor / touch reticle (base pass only)
+  if (uIsBasePass > 0.5 && uPointer.w > 0.01) {
     float pDist = length(screenPx - uPointer.xy);
     float r = uPointer.z;
     float ring = exp(-pow((pDist - r) * 0.65, 2.0));
     float fill = smoothstep(r, 0.0, pDist) * 0.08;
     vec3 rColor = uPointerMode < 0.5
-      ? vec3(0.22, 0.85, 0.98)  // cyan spawn reticle
-      : vec3(0.98, 0.34, 0.44); // rose kill reticle
+      ? vec3(0.22, 0.85, 0.98)
+      : vec3(0.98, 0.34, 0.44);
     col += rColor * (ring * 0.42 + fill) * uPointer.w;
   }
 
-  // Subtle filmic tone mapping keeps overlapping bright flashes lush, never clipped harsh
-  col = col / (1.0 + col * 0.22);
-  col = clamp(col, 0.0, 1.0);
-
-  gl_FragColor = vec4(col, 1.0);
+  if (uIsBasePass > 0.5) {
+    col = col / (1.0 + col * 0.22);
+    col = clamp(col, 0.0, 1.0);
+    gl_FragColor = vec4(col, 1.0);
+  } else {
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), outAlpha);
+  }
 }
 `;
 
@@ -189,6 +258,7 @@ export class LifeRenderer {
 
   private program: WebGLProgram | null = null;
   private stateTex: WebGLTexture | null = null;
+  private depthTex: WebGLTexture | null = null;
   private atlasTex: WebGLTexture | null = null;
   private vbo: WebGLBuffer | null = null;
 
@@ -199,11 +269,18 @@ export class LifeRenderer {
   private uCellPx: WebGLUniformLocation | null = null;
   private uTime: WebGLUniformLocation | null = null;
   private uStateTex: WebGLUniformLocation | null = null;
+  private uDepthTex: WebGLUniformLocation | null = null;
   private uAtlasTex: WebGLUniformLocation | null = null;
   private uPointer: WebGLUniformLocation | null = null;
   private uPointerMode: WebGLUniformLocation | null = null;
   private uAtlasCols: WebGLUniformLocation | null = null;
   private uAtlasRows: WebGLUniformLocation | null = null;
+  private uLayerZ: WebGLUniformLocation | null = null;
+  private uLayerOpacity: WebGLUniformLocation | null = null;
+  private uIsBasePass: WebGLUniformLocation | null = null;
+  private uRotZ: WebGLUniformLocation | null = null;
+  private uTiltX: WebGLUniformLocation | null = null;
+  private uDepthScale: WebGLUniformLocation | null = null;
 
   private widthCss = 1;
   private heightCss = 1;
@@ -310,10 +387,31 @@ export class LifeRenderer {
     );
     gl.generateMipmap(gl.TEXTURE_2D);
 
+    // Depth extrusion texture (GRID_W x GRID_H)
+    const depthTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, depthTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      engine.width,
+      engine.height,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      engine.depthTexData
+    );
+
     this.gl = gl;
     this.program = prog;
     this.vbo = vbo;
     this.stateTex = stateTex;
+    this.depthTex = depthTex;
     this.atlasTex = atlasTex;
 
     this.uResolution = gl.getUniformLocation(prog, "uResolution");
@@ -323,14 +421,22 @@ export class LifeRenderer {
     this.uCellPx = gl.getUniformLocation(prog, "uCellPx");
     this.uTime = gl.getUniformLocation(prog, "uTime");
     this.uStateTex = gl.getUniformLocation(prog, "uStateTex");
+    this.uDepthTex = gl.getUniformLocation(prog, "uDepthTex");
     this.uAtlasTex = gl.getUniformLocation(prog, "uAtlasTex");
     this.uPointer = gl.getUniformLocation(prog, "uPointer");
     this.uPointerMode = gl.getUniformLocation(prog, "uPointerMode");
     this.uAtlasCols = gl.getUniformLocation(prog, "uAtlasCols");
     this.uAtlasRows = gl.getUniformLocation(prog, "uAtlasRows");
+    this.uLayerZ = gl.getUniformLocation(prog, "uLayerZ");
+    this.uLayerOpacity = gl.getUniformLocation(prog, "uLayerOpacity");
+    this.uIsBasePass = gl.getUniformLocation(prog, "uIsBasePass");
+    this.uRotZ = gl.getUniformLocation(prog, "uRotZ");
+    this.uTiltX = gl.getUniformLocation(prog, "uTiltX");
+    this.uDepthScale = gl.getUniformLocation(prog, "uDepthScale");
 
     gl.uniform1i(this.uStateTex, 0);
     gl.uniform1i(this.uAtlasTex, 1);
+    gl.uniform1i(this.uDepthTex, 2);
     gl.uniform2f(this.uGridSize, engine.width, engine.height);
     gl.uniform1f(this.uAtlasCols, ATLAS_COLS);
     gl.uniform1f(this.uAtlasRows, ATLAS_ROWS);
@@ -393,6 +499,23 @@ export class LifeRenderer {
         engine.textureDirty = false;
       }
 
+      if (engine.depthDirty) {
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
+        gl.texSubImage2D(
+          gl.TEXTURE_2D,
+          0,
+          0,
+          0,
+          engine.width,
+          engine.height,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          engine.depthTexData
+        );
+        engine.depthDirty = false;
+      }
+
       gl.uniform2f(this.uResolution, this.widthCss, this.heightCss);
       gl.uniform1f(this.uDpr, this.dpr);
       gl.uniform2f(this.uCamera, camera.x, camera.y);
@@ -406,8 +529,37 @@ export class LifeRenderer {
         pointer.active ? (pointer.pressing ? 1.0 : 0.6) : 0.0
       );
       gl.uniform1f(this.uPointerMode, pointer.mode === "kill" ? 1.0 : 0.0);
+      gl.uniform1f(this.uRotZ, camera.rotZ);
+      gl.uniform1f(this.uTiltX, camera.tiltX);
 
+      // Vertical stack separation scales cleanly with viewport size
+      const depthSpanPx = Math.min(this.widthCss, this.heightCss) * 0.24;
+      gl.uniform1f(this.uDepthScale, depthSpanPx);
+
+      // Base pass (background + z=0 VONK plane + cursor reticle)
+      gl.disable(gl.BLEND);
+      gl.uniform1f(this.uIsBasePass, 1.0);
+      gl.uniform1f(this.uLayerZ, 0.0);
+      gl.uniform1f(this.uLayerOpacity, 1.0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // When rotated/tilted in 3D, draw stacked vertical symbol layers with additive blending
+      const is3D = Math.abs(camera.tiltX) > 0.005 || Math.abs(camera.rotZ) > 0.005;
+      if (is3D) {
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+        gl.uniform1f(this.uIsBasePass, 0.0);
+
+        const layers = [-1.0, -0.78, -0.56, -0.34, -0.16, 0.16, 0.34, 0.56, 0.78, 1.0];
+        for (let i = 0; i < layers.length; i++) {
+          const lz = layers[i];
+          const opacity = 0.52 * (1.0 - Math.abs(lz) * 0.42);
+          gl.uniform1f(this.uLayerZ, lz);
+          gl.uniform1f(this.uLayerOpacity, opacity);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+        gl.disable(gl.BLEND);
+      }
       return;
     }
 
@@ -467,6 +619,7 @@ export class LifeRenderer {
     const gl = this.gl;
     if (!gl) return;
     if (this.stateTex) gl.deleteTexture(this.stateTex);
+    if (this.depthTex) gl.deleteTexture(this.depthTex);
     if (this.atlasTex) gl.deleteTexture(this.atlasTex);
     if (this.vbo) gl.deleteBuffer(this.vbo);
     if (this.program) gl.deleteProgram(this.program);
