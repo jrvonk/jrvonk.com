@@ -1,0 +1,14 @@
+services:
+  jrvonk-site:
+    build: .
+    image: jrvonk-site:latest
+    container_name: jrvonk-site
+    restart: unless-stopped
+    networks:
+      - swag
+
+# No published ports: only SWAG reaches this container, over its own network.
+networks:
+  swag:
+    external: true
+    name: ${SWAG_NETWORK:?set SWAG_NETWORK to the Docker network SWAG is on}
