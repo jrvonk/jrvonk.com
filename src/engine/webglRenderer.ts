@@ -25,6 +25,48 @@ void main() {
 }
 `;
 
+// Tilt (radians) at which the RGB split reaches full strength. Matches the
+// ~36 deg pitch used by the 3D reveal in App.tsx.
+const ABERRATION_FULL_TILT = 0.64;
+// Largest channel shift at the screen corners at full tilt, in CSS px.
+const ABERRATION_MAX_SHIFT_PX = 9.0;
+// Below this strength the post-process pass is skipped entirely (top-down view).
+const ABERRATION_EPSILON = 0.002;
+
+// Post-process pass: splits the rendered scene into offset R, G and B copies.
+// Red and blue slide apart along the pitch axis (screen Y) and outward from
+// the center, so the image stays converged at the middle and fringes grow
+// toward the edges, like a lens pushed off-axis.
+const ABERRATION_SHADER = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+uniform sampler2D uScene;
+uniform vec2 uBufferSize;     // drawing-buffer size in device px
+uniform float uShiftPx;       // max shift in device px (0 = converged)
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / uBufferSize;
+  // Position relative to center, in units of half the shorter screen side.
+  vec2 p = (gl_FragCoord.xy - 0.5 * uBufferSize) / (0.5 * min(uBufferSize.x, uBufferSize.y));
+
+  // Radial spread, stronger along the tilt (vertical) axis, plus a small
+  // constant vertical bias. A landscape corner moves by about uShiftPx.
+  vec2 spread = vec2(p.x * 0.35, p.y * 0.65 + 0.1);
+  float len = length(spread);
+  if (len > 1.2) spread *= 1.2 / len;
+  vec2 off = spread * uShiftPx / uBufferSize;
+
+  float red = texture2D(uScene, uv + off).r;
+  float green = texture2D(uScene, uv).g;
+  float blue = texture2D(uScene, uv - off).b;
+  gl_FragColor = vec4(red, green, blue, 1.0);
+}
+`;
+
 const FRAGMENT_SHADER = `
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -262,6 +304,16 @@ export class LifeRenderer {
   private atlasTex: WebGLTexture | null = null;
   private vbo: WebGLBuffer | null = null;
 
+  // Chromatic aberration post-process (only used while the camera is tilted)
+  private aberrationProgram: WebGLProgram | null = null;
+  private sceneTex: WebGLTexture | null = null;
+  private sceneFbo: WebGLFramebuffer | null = null;
+  private sceneTexW = 0;
+  private sceneTexH = 0;
+  private uAbScene: WebGLUniformLocation | null = null;
+  private uAbBufferSize: WebGLUniformLocation | null = null;
+  private uAbShiftPx: WebGLUniformLocation | null = null;
+
   private uResolution: WebGLUniformLocation | null = null;
   private uDpr: WebGLUniformLocation | null = null;
   private uGridSize: WebGLUniformLocation | null = null;
@@ -327,6 +379,8 @@ export class LifeRenderer {
     if (!prog) return;
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
+    // Both programs share the full-screen triangle on attribute 0
+    gl.bindAttribLocation(prog, 0, "aPos");
     gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
       console.error("Program link error:", gl.getProgramInfoLog(prog));
@@ -343,9 +397,8 @@ export class LifeRenderer {
       new Float32Array([-1, -1, 3, -1, -1, 3]),
       gl.STATIC_DRAW
     );
-    const aPos = gl.getAttribLocation(prog, "aPos");
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
     // State texture (GRID_W x GRID_H, NEAREST for crisp integer lookup)
     const stateTex = gl.createTexture();
@@ -440,6 +493,74 @@ export class LifeRenderer {
     gl.uniform2f(this.uGridSize, engine.width, engine.height);
     gl.uniform1f(this.uAtlasCols, ATLAS_COLS);
     gl.uniform1f(this.uAtlasRows, ATLAS_ROWS);
+
+    this.initAberration(gl, vs);
+    gl.useProgram(prog);
+  }
+
+  private initAberration(gl: WebGLRenderingContext, vs: WebGLShader): void {
+    const fs = this.compileShader(gl, gl.FRAGMENT_SHADER, ABERRATION_SHADER);
+    if (!fs) return;
+    const prog = gl.createProgram();
+    if (!prog) return;
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.bindAttribLocation(prog, 0, "aPos");
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error("Aberration program link error:", gl.getProgramInfoLog(prog));
+      gl.deleteProgram(prog);
+      return;
+    }
+
+    const tex = gl.createTexture();
+    const fbo = gl.createFramebuffer();
+    if (!tex || !fbo) {
+      gl.deleteProgram(prog);
+      return;
+    }
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    this.aberrationProgram = prog;
+    this.sceneTex = tex;
+    this.sceneFbo = fbo;
+    this.uAbScene = gl.getUniformLocation(prog, "uScene");
+    this.uAbBufferSize = gl.getUniformLocation(prog, "uBufferSize");
+    this.uAbShiftPx = gl.getUniformLocation(prog, "uShiftPx");
+
+    gl.useProgram(prog);
+    gl.uniform1i(this.uAbScene, 3);
+  }
+
+  // (Re)allocate the offscreen scene target to match the drawing buffer.
+  // Returns false if the framebuffer can't be used, so the caller draws directly.
+  private ensureSceneTarget(gl: WebGLRenderingContext, w: number, h: number): boolean {
+    if (!this.sceneTex || !this.sceneFbo) return false;
+    if (this.sceneTexW !== w || this.sceneTexH !== h) {
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.sceneTex, 0);
+      const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (!ok) {
+        // Give up on the effect rather than retrying every frame
+        gl.deleteFramebuffer(this.sceneFbo);
+        gl.deleteTexture(this.sceneTex);
+        this.sceneFbo = null;
+        this.sceneTex = null;
+        return false;
+      }
+      this.sceneTexW = w;
+      this.sceneTexH = h;
+    }
+    return true;
   }
 
   public resize(): { width: number; height: number; dpr: number } {
@@ -536,6 +657,26 @@ export class LifeRenderer {
       const depthSpanPx = Math.min(this.widthCss, this.heightCss) * 0.24;
       gl.uniform1f(this.uDepthScale, depthSpanPx);
 
+      // Chromatic aberration: converged when looking straight down, splitting
+      // as the camera pitches away from top-down. Z rotation alone keeps it sharp.
+      const tiltAmount = Math.min(
+        1.25,
+        Math.abs(Math.sin(camera.tiltX)) / Math.sin(ABERRATION_FULL_TILT)
+      );
+      // Ease in so small tilts stay nearly clean
+      const aberration = tiltAmount * tiltAmount * (3 - 2 * Math.min(1, tiltAmount));
+      const bufW = this.canvas.width;
+      const bufH = this.canvas.height;
+      const useAberration =
+        aberration > ABERRATION_EPSILON &&
+        this.aberrationProgram !== null &&
+        this.ensureSceneTarget(gl, bufW, bufH);
+
+      if (useAberration) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
+        gl.viewport(0, 0, bufW, bufH);
+      }
+
       // Base pass (background + z=0 VONK plane + cursor reticle)
       gl.disable(gl.BLEND);
       gl.uniform1f(this.uIsBasePass, 1.0);
@@ -559,6 +700,17 @@ export class LifeRenderer {
           gl.drawArrays(gl.TRIANGLES, 0, 3);
         }
         gl.disable(gl.BLEND);
+      }
+
+      if (useAberration && this.aberrationProgram) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, bufW, bufH);
+        gl.useProgram(this.aberrationProgram);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
+        gl.uniform2f(this.uAbBufferSize, bufW, bufH);
+        gl.uniform1f(this.uAbShiftPx, aberration * ABERRATION_MAX_SHIFT_PX * this.dpr);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
       }
       return;
     }
@@ -623,6 +775,9 @@ export class LifeRenderer {
     if (this.atlasTex) gl.deleteTexture(this.atlasTex);
     if (this.vbo) gl.deleteBuffer(this.vbo);
     if (this.program) gl.deleteProgram(this.program);
+    if (this.sceneFbo) gl.deleteFramebuffer(this.sceneFbo);
+    if (this.sceneTex) gl.deleteTexture(this.sceneTex);
+    if (this.aberrationProgram) gl.deleteProgram(this.aberrationProgram);
     this.gl = null;
   }
 }
